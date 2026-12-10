@@ -495,6 +495,9 @@ Math.random=_origRandom;
 // ================================================================ NETWORK (PeerJS, host-authoritative)
 const SB_URL='https://ntykytpngslkytfyuaee.supabase.co';
 const SB_KEY='eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im50eWt5dHBuZ3Nsa3l0Znl1YWVlIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzYwMzE1ODYsImV4cCI6MjA5MTYwNzU4Nn0.H8-o0luMghqeJltLOxg4hjhzyniDiTu9zA5fehCntJw';
+// shared link uses the default room; ?room=xyz gives a private match channel
+const ROOM=(()=>{ try{ return new URLSearchParams(location.search).get('room')||'arena'; }catch(e){ return 'arena'; } })().replace(/[^a-z0-9_-]/gi,'').slice(0,24)||'arena';
+const CHANNEL='bloodwork-'+ROOM;
 const TYPE_KEYS=['grunt','runner','brute'];
 const NET={
   mode:'solo',                 // solo | host | client
@@ -507,6 +510,7 @@ const NET={
   lastInput:0, lastState:0, lastBoard:0,
 };
 const myNetId='p'+Math.random().toString(36).slice(2,10);
+const killLog=[];
 let myId='local';
 let myName='PLAYER';
 let myJoinAt=0;
@@ -682,7 +686,7 @@ function startMatch(){
     startEl.querySelector('h1').textContent='MATCH STARTED';
     startEl.querySelector('button').textContent='ENTER THE MATCH';
   }
-  document.body.requestPointerLock();
+  try{document.body.requestPointerLock();}catch(e){}
 }
 document.getElementById('start-match').addEventListener('click', startMatch);
 
@@ -693,7 +697,7 @@ function soloFallback(){
   if(NET.ch){ try{NET.ch.unsubscribe();}catch(e){} NET.ch=null; }
   lobbyEl.style.display='none';
   resetGame(); updateNetstat(); renderLeaderboard();
-  document.body.requestPointerLock();
+  try{document.body.requestPointerLock();}catch(e){}
 }
 function sendNet(msg){
   if(!NET.ch) return;
@@ -704,7 +708,7 @@ function startNet(){
   startEl.style.display='none';
   if(typeof supabase==='undefined' || !supabase.createClient){ soloFallback(); return; }
   NET.sb=supabase.createClient(SB_URL, SB_KEY, {realtime:{params:{eventsPerSecond:100}}});
-  NET.ch=NET.sb.channel('bloodwork-arena');
+  NET.ch=NET.sb.channel(CHANNEL);
   NET.ch.on('broadcast', {event:'bw'}, ({payload})=>{ routeMsg(payload); });
   NET.ch.subscribe((status)=>{
     if(status==='SUBSCRIBED' && !NET.netDone && !NET.roster[myNetId]){
@@ -792,7 +796,7 @@ function routeMsg(m){
     const pl=ensurePlayer(m.id);
     pl.pos.set(m.x,m.y,m.z); pl.target.set(m.x,m.y,m.z);
     pl.yaw=m.yaw; pl.pitch=m.pitch;
-    pl.hp=m.hp; pl.weapon=m.weapon; pl.ammo=m.ammo; pl.cash=m.cash; pl.kills=m.kills; pl.grenades=m.grenades;
+    pl.weapon=m.weapon; pl.ammo=m.ammo; pl.grenades=m.grenades;
     if(m.dead && !pl.dead){ pl.dead=true; pl.respawnT=3; }
     return;
   }
@@ -921,7 +925,7 @@ function broadcastState(){
     p.push([id, pl.pos.x, pl.pos.y, pl.pos.z, pl.yaw, pl.pitch, pl.hp, pl.weapon, pl.ammo, pl.cash, pl.kills, pl.dead?1:0, pl.name, pl.grenades||0]);
   }
   const e=[];
-  enemies.forEach(en=>{ e.push([en.id, en.group.position.x, en.group.position.y, en.group.position.z, en.group.rotation.y, en.hp, TYPE_KEYS.indexOf(en.typeKey), en.alive?0:1]); });
+  enemies.forEach(en=>{ e.push([en.id, en.group.position.x, en.group.position.y, en.group.position.z, en.group.rotation.y, en.hp, TYPE_KEYS.indexOf(en.typeKey), en.alive?1:0]); });
   const b=ammoBoxes.map(ab=>[ab.x,ab.z]);
   const fx=NET.fxQueue.splice(0);
   const msg={t:'st', p, e, b, fx};
@@ -1155,14 +1159,14 @@ let locked=false, started=false;
 const startEl=document.getElementById('start'), gameoverEl=document.getElementById('gameover');
 document.getElementById('play-btn').addEventListener('click', ()=>{
   audio().resume();
-  if(NET.started){ document.body.requestPointerLock(); return; }
+  if(NET.started){ try{document.body.requestPointerLock();}catch(e){} return; }
   const inp=document.getElementById('name-input');
   myName=((inp&&inp.value)||'').trim().slice(0,14) || ('PLAYER-'+Math.floor(Math.random()*900+100));
   try{ localStorage.setItem('bw-name', myName); }catch(e){}
   started=true;
   startNet();
 });
-document.getElementById('retry-btn').addEventListener('click', ()=>{ resetGame(); document.body.requestPointerLock(); });
+document.getElementById('retry-btn').addEventListener('click', ()=>{ resetGame(); try{document.body.requestPointerLock();}catch(e){} });
 document.addEventListener('pointerlockchange', ()=>{
   locked = document.pointerLockElement === document.body;
   if(locked && player.alive && !player.dead){ startEl.style.display='none'; gameoverEl.style.display='none'; }
@@ -1294,6 +1298,7 @@ function resolveShot(origin, dir, W, shooterId){
         if(en.hp<=0) killEnemy(en, h.point, false, shooterId);
       }
     } else if(p===0){
+      killLog.push({miss:true, by:shooterId});
       const gh=raycaster.intersectObject(ground,false);
       if(gh.length) netFx({k:'dust', p:[gh[0].point.x,gh[0].point.y,gh[0].point.z]});
     }
@@ -1392,7 +1397,7 @@ function openShop(){
 function closeShop(){
   shopOpen=false;
   shopEl.style.display='none';
-  if(player.alive) document.body.requestPointerLock();
+  if(player.alive) try{document.body.requestPointerLock();}catch(e){}
 }
 function buyWeapon(key){
   const W=WEAPONS[key];
@@ -1680,11 +1685,13 @@ function pickType(){
 
 function killEnemy(en, point, headshot, byId){
   if(!en.alive) return;
+  killLog.push({enemy:en.id, byId:byId===undefined?myId:byId, headshot:!!headshot, myId});
+  if(killLog.length>300) killLog.shift();
   en.alive=false;
   if(byId===undefined) byId=myId;
   const mine = byId===myId || NET.mode==='solo';
   if(mine) player.kills++;
-  else { const pl=NET.players[byId]; if(pl) pl.kills++; }
+  else { const pl=NET.players[byId]; if(pl){ pl.kills++; killLog[killLog.length-1].credit=pl.kills; killLog[killLog.length-1].mode=NET.mode; } else { killLog[killLog.length-1].credit='noplayer'; killLog[killLog.length-1].mode=NET.mode; } }
   const bounty = en.type===ENEMY_TYPES.brute ? 150 : en.type===ENEMY_TYPES.runner ? 40 : 60;
   if(mine){ player.cash+=bounty; updateCashHud(); showMsg('+$'+bounty); }
   else { const pl=NET.players[byId]; if(pl) pl.cash+=bounty; }
@@ -1993,7 +2000,7 @@ function animate(){
   // ---- network tick ----
   if(NET.mode==='client' && NET.ch && locked && performance.now()-NET.lastInput>50){
     NET.lastInput=performance.now();
-    sendNet({t:'in', x:player.pos.x, y:player.pos.y, z:player.pos.z, yaw:player.yaw, pitch:player.pitch, hp:player.hp, weapon:player.weapon, ammo:player.ammo, cash:player.cash, kills:player.kills, dead:player.dead?1:0, grenades:player.grenades});
+    sendNet({t:'in', x:player.pos.x, y:player.pos.y, z:player.pos.z, yaw:player.yaw, pitch:player.pitch, weapon:player.weapon, ammo:player.ammo, dead:player.dead?1:0, grenades:player.grenades});
   }
   if(NET.mode==='host' && NET.started && performance.now()-NET.lastState>66){
     NET.lastState=performance.now();
@@ -2089,6 +2096,7 @@ function animate(){
 }
 window.__dbg={
   enemies, dying, player, bloodParticles, ammoBoxes, rockets, pickups, net:NET,
+  clientEnemies, resolveShot, WEAPONS, killLog,
   killEnemy, spawnEnemy, nextWave, startMatch, pump:()=>animate(),
   setLocked:v=>{ locked=v; },
   setMyName:n=>{ myName=n; },
