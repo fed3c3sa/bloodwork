@@ -89,24 +89,39 @@
   <div id="shop-items"></div>
   <button id="shop-close">CLOSE [B]</button>
 </div>
-<div class="overlay" id="lobby">
+<div class="overlay" id="lobby" style="display:none;">
   <h1>LOBBY</h1>
   <p id="lobby-note">Waiting for players…</p>
   <div id="lobby-list"></div>
   <button id="start-match" style="display:none;">START MATCH</button>
 </div>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.2/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
 <script>
 (function(){
 "use strict";
+// visible error panel so nothing fails silently
+window.onerror=function(msg,src,line){
+  let el=document.getElementById('errbox');
+  if(!el){
+    el=document.createElement('div'); el.id='errbox';
+    el.style.cssText='position:fixed;left:10px;bottom:10px;z-index:9999;background:#5a0e0e;color:#ffb0b0;font:12px/1.5 monospace;padding:10px 14px;border-radius:8px;max-width:60vw;white-space:pre-wrap;pointer-events:none;';
+    document.body.appendChild(el);
+  }
+  el.textContent+='ERR: '+msg+(line?' (line '+line+')':'')+'\n';
+};
 // ================================================================ renderer
 const scene = new THREE.Scene();
 const FOG_COLOR = 0x0c0e16;
 scene.fog = new THREE.Fog(FOG_COLOR, 30, 110);
 
 const camera = new THREE.PerspectiveCamera(75, innerWidth/innerHeight, 0.1, 500);
-const renderer = new THREE.WebGLRenderer({antialias:true});
+let renderer;
+try{ renderer = new THREE.WebGLRenderer({antialias:true}); }
+catch(err){
+  window.onerror('WebGL could not start: '+err.message, location.href, 0);
+  return;
+}
 renderer.setPixelRatio(Math.min(devicePixelRatio,2));
 renderer.setSize(innerWidth, innerHeight);
 renderer.shadowMap.enabled = true;
@@ -478,21 +493,24 @@ makeRock(6,4,1.6); makeRock(-7,-5,1.3);
 
 Math.random=_origRandom;
 // ================================================================ NETWORK (PeerJS, host-authoritative)
-const HOST_ID='bloodwork-arena-x7q2';
+const SB_URL='https://ntykytpngslkytfyuaee.supabase.co';
+const SB_KEY='eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im50eWt5dHBuZ3Nsa3l0Znl1YWVlIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzYwMzE1ODYsImV4cCI6MjA5MTYwNzU4Nn0.H8-o0luMghqeJltLOxg4hjhzyniDiTu9zA5fehCntJw';
 const TYPE_KEYS=['grunt','runner','brute'];
 const NET={
   mode:'solo',                 // solo | host | client
-  peer:null, conn:null, conns:[],
+  sb:null, ch:null,
+  roster:{},                   // id -> {name, joinAt, lastSeen}
   players:{},                  // id -> remote player entry
   pickupSeq:1,
   started:false,
   fxQueue:[],
   lastInput:0, lastState:0, lastBoard:0,
 };
+const myNetId='p'+Math.random().toString(36).slice(2,10);
 let myId='local';
 let myName='PLAYER';
+let myJoinAt=0;
 let lastWeapon='pistol';
-let lobbyNames={};
 const lobbyEl=document.getElementById('lobby');
 
 function isAuthority(){ return NET.mode==='solo' || NET.mode==='host'; }
@@ -599,17 +617,45 @@ function respawnTick(dt){
   }
 }
 
-// ---------------- lobby ----------------
+// ---------------- lobby & host election ----------------
+// The player who joined earliest is always the host and decides when to start.
+function hostId(){
+  let best=null;
+  for(const id in NET.roster){
+    const e=NET.roster[id];
+    if(!best || e.joinAt<NET.roster[best].joinAt || (e.joinAt===NET.roster[best].joinAt && id<best)) best=id;
+  }
+  return best||myNetId;
+}
+function refreshHost(){
+  if(!NET.roster[myNetId]) return;
+  const wasHost=NET.mode==='host';
+  if(hostId()===myNetId) NET.mode='host';
+  else NET.mode='client';
+  if(!wasHost && NET.mode==='host' && NET.started){
+    backToLobby('The host left — you are the host now. Press START for a new match.');
+  }
+}
+function backToLobby(note){
+  NET.started=false;
+  lobbyEl.style.display='flex';
+  document.getElementById('lobby-note').textContent=note;
+  renderLobby();
+}
 function renderLobby(){
   const list=document.getElementById('lobby-list');
-  let html='<div>'+esc(myName)+(NET.mode==='host'?' (host — you)':' (you)')+'</div>';
-  for(const id in lobbyNames) html+='<div>'+esc(lobbyNames[id])+'</div>';
-  const n=Object.keys(lobbyNames).length+1;
+  const ids=Object.keys(NET.roster);
+  let html='<div>'+esc(myName)+' (you)</div>';
+  for(const id of ids){ if(id!==myNetId) html+='<div>'+esc(NET.roster[id].name)+'</div>'; }
+  const n=ids.length;
+  const note=document.getElementById('lobby-note');
   if(NET.mode==='host'){
-    document.getElementById('lobby-note').textContent=n+' player(s) in lobby — you decide when to start.';
+    note.textContent=n<=1 ? 'You are the first player — others can join with this link. Press START when ready.' : n+' players in lobby — you decide when to start.';
     document.getElementById('start-match').style.display='';
   } else {
-    document.getElementById('lobby-note').textContent='Waiting for the host to start the match…';
+    const h=hostId();
+    const hn=(NET.roster[h]&&NET.roster[h].name)||'the host';
+    note.textContent='Waiting for '+hn+' to start the match…';
     document.getElementById('start-match').style.display='none';
   }
   list.innerHTML=html;
@@ -617,23 +663,19 @@ function renderLobby(){
 }
 function updateNetstat(){
   const el=document.getElementById('netstat');
-  const n=Object.keys(NET.players).length+1;
+  const n=Object.keys(NET.roster).length;
   if(NET.mode==='solo') el.textContent='SOLO';
   else if(NET.mode==='host') el.textContent='ONLINE — HOST — '+n+' players';
   else el.textContent='ONLINE — '+n+' players';
 }
-function broadcastLobby(){
-  const names=[];
-  for(const id in lobbyNames) names.push([id,lobbyNames[id]]);
-  NET.conns.forEach(c=>{ try{c.send({t:'lobby', names});}catch(e){} });
-  renderLobby();
-}
 function startMatch(){
-  NET.started=true;
+  if(!NET.started){
+    NET.started=true;
+    resetGame();
+  }
   lobbyEl.style.display='none';
-  resetGame();
   if(NET.mode==='host'){
-    NET.conns.forEach(c=>{ try{c.send({t:'start'});}catch(e){} });
+    sendNet({t:'start'});
     broadcastPickups();
   } else {
     startEl.style.display='flex';
@@ -644,128 +686,139 @@ function startMatch(){
 }
 document.getElementById('start-match').addEventListener('click', startMatch);
 
-// ---------------- peer setup ----------------
+// ---------------- central hub (Supabase realtime) ----------------
 function soloFallback(){
+  NET.netDone=true;
   NET.mode='solo'; myId='local'; NET.started=true;
+  if(NET.ch){ try{NET.ch.unsubscribe();}catch(e){} NET.ch=null; }
+  lobbyEl.style.display='none';
   resetGame(); updateNetstat(); renderLeaderboard();
   document.body.requestPointerLock();
 }
+function sendNet(msg){
+  if(!NET.ch) return;
+  msg.id=msg.id||myNetId;
+  try{ NET.ch.send({type:'broadcast', event:'bw', payload:msg}); }catch(e){}
+}
 function startNet(){
   startEl.style.display='none';
-  if(typeof Peer==='undefined'){ soloFallback(); return; }
-  tryBecomeHost();
-}
-function tryBecomeHost(){
-  if(NET.peer){ try{NET.peer.destroy();}catch(e){} NET.peer=null; }
-  const peer=new Peer(HOST_ID,{debug:0});
-  NET.peer=peer;
-  peer.on('open', ()=>{ NET.mode='host'; myId=HOST_ID; lobbyEl.style.display='flex'; renderLobby(); });
-  peer.on('error', err=>{
-    if(err.type==='unavailable-id'){ joinAsClient(); }
-    else if(err.type==='peer-unavailable'||err.type==='network'){
-      NET.netTries=(NET.netTries||0)+1;
-      if(NET.netTries>=4){ soloFallback(); return; }
-      setTimeout(()=>{ if(NET.mode!=='host') tryBecomeHost(); }, err.type==='network'?3000:2500);
+  if(typeof supabase==='undefined' || !supabase.createClient){ soloFallback(); return; }
+  NET.sb=supabase.createClient(SB_URL, SB_KEY, {realtime:{params:{eventsPerSecond:100}}});
+  NET.ch=NET.sb.channel('bloodwork-arena');
+  NET.ch.on('broadcast', {event:'bw'}, ({payload})=>{ routeMsg(payload); });
+  NET.ch.subscribe((status)=>{
+    if(status==='SUBSCRIBED' && !NET.netDone && !NET.roster[myNetId]){
+      myId=myNetId; myJoinAt=Date.now();
+      NET.roster[myNetId]={name:myName, joinAt:myJoinAt, lastSeen:Date.now()};
+      refreshHost();
+      sendNet({t:'hello', id:myNetId, name:myName, joinAt:myJoinAt});
+      lobbyEl.style.display='flex';
+      document.getElementById('lobby-note').textContent='Connecting…';
+      updateNetstat(); renderLobby();
+      setInterval(()=>{
+        if(!NET.roster[myNetId]) return;
+        NET.roster[myNetId].lastSeen=Date.now();
+        sendNet({t:'hb', id:myNetId, name:myName, joinAt:myJoinAt});
+      }, 2000);
     }
   });
-  peer.on('connection', conn=>{
-    NET.conns.push(conn);
-    conn.on('data', d=>handleHostMsg(conn, d));
-    conn.on('close', ()=>{
-      NET.conns=NET.conns.filter(c=>c!==conn);
-      removePlayer(conn.peer);
-      broadcastLobby();
-    });
-  });
-}
-function joinAsClient(){
-  if(NET.peer){ try{NET.peer.destroy();}catch(e){} NET.peer=null; }
-  const peer=new Peer({debug:0});
-  NET.peer=peer;
-  peer.on('open', ()=>{
-    const conn=peer.connect(HOST_ID,{reliable:false});
-    NET.conn=conn;
-    conn.on('open', ()=>{
-      NET.mode='client'; myId=NET.peer.id;
-      NET.joinedAt=Date.now(); NET.hostMsgAt=0;
-      conn.send({t:'hello', name:myName});
-      lobbyEl.style.display='flex';
-      document.getElementById('lobby-note').textContent='Joined as '+myName+' — connecting to host…';
-      updateNetstat();
-    });
-    conn.on('data', d=>handleClientMsg(d));
-    conn.on('close', ()=>{ NET.conn=null; NET.mode='solo'; setTimeout(()=>{ if(NET.mode!=='host') tryBecomeHost(); }, 2000); });
-  });
-  peer.on('error', err=>{
-    if(err.type==='peer-unavailable'){ setTimeout(()=>{ if(NET.mode!=='host') tryBecomeHost(); }, 2500); }
-  });
+  setTimeout(()=>{ if(!NET.netDone && !NET.roster[myNetId]) soloFallback(); }, 8000);
 }
 function removePlayer(id){
   const pl=NET.players[id];
   if(pl && pl.avatar) scene.remove(pl.avatar);
   delete NET.players[id];
 }
-
-// If nobody answers as host within a few seconds (stale id from a closed tab,
-// host offline, …), take over hosting automatically so the first player is never stuck.
+// prune players whose heartbeat stopped (closed tab, lost connection)
 setInterval(()=>{
-  if(NET.mode==='client' && !NET.started){
-    const silent=!NET.hostMsgAt || (Date.now()-NET.hostMsgAt>8000);
-    const alone=Object.keys(lobbyNames).length===0;
-    if(alone && silent && Date.now()-(NET.joinedAt||0)>6000){
-      NET.mode='pending';
-      if(NET.peer){ try{NET.peer.destroy();}catch(e){} NET.peer=null; }
-      NET.conn=null;
-      const note=document.getElementById('lobby-note');
-      if(note) note.textContent='No host found — claiming hosting…';
-      tryBecomeHost();
+  if(!NET.roster[myNetId]) return;
+  const now=Date.now();
+  const before=hostId();
+  let changed=false;
+  for(const id in NET.roster){
+    if(id!==myNetId && now-NET.roster[id].lastSeen>6000){
+      delete NET.roster[id];
+      removePlayer(id);
+      changed=true;
     }
   }
-},2000);
+  if(changed){
+    refreshHost();
+    if(NET.started && hostId()!==before){
+      if(NET.mode==='host') backToLobby('The host left — you are the host now. Press START for a new match.');
+      else backToLobby('The host left — waiting for a new host…');
+    }
+    renderLobby();
+  }
+}, 2000);
 
-// ---------------- host message handling ----------------
-function handleHostMsg(conn, d){
-  if(d.t==='hello'){
-    lobbyNames[conn.peer]=String(d.name||'PLAYER').slice(0,14);
-    broadcastLobby();
-    if(NET.started){
-      try{ conn.send({t:'start'}); }catch(e){}
-      try{ conn.send({t:'pick', list:pickups.map(p=>[p.id,p.type,p.x,p.z])}); }catch(e){}
+// ---------------- message routing (everything flows through the central channel) ----------------
+function ensurePlayer(id){
+  let pl=NET.players[id];
+  if(!pl){
+    const y=heightAt(0,10)+1.7;
+    pl=NET.players[id]={name:(NET.roster[id]&&NET.roster[id].name)||'PLAYER', pos:new THREE.Vector3(0,y,10), target:new THREE.Vector3(0,y,10), yaw:Math.PI, pitch:0, hp:100, maxHp:100, weapon:'pistol', ammo:12, cash:0, kills:0, dead:false, respawnT:0, grenades:3, avatar:buildAvatar(pl_name(NET.roster[id]))};
+    scene.add(pl.avatar);
+  }
+  return pl;
+}
+function pl_name(r){ return (r&&r.name)||'PLAYER'; }
+function routeMsg(m){
+  if(!m || !m.id || m.id===myNetId) return;
+  if(m.t==='hello'||m.t==='hb'){
+    const isNew=!NET.roster[m.id];
+    NET.roster[m.id]={name:String(m.name||'PLAYER').slice(0,14), joinAt:m.joinAt||Date.now(), lastSeen:Date.now()};
+    if(isNew && NET.mode==='host' && NET.started){
+      ensurePlayer(m.id);
+      sendNet({t:'start'});
+      broadcastPickups();
+    }
+    refreshHost();
+    renderLobby();
+    if(!NET.started) return;
+  }
+  if(m.t==='start'){
+    if(NET.mode!=='host' && !NET.started) startMatch();
+    return;
+  }
+  if(m.t==='pick' && NET.mode!=='host'){
+    clearPickups();
+    m.list.forEach(([id,type,x,z])=>spawnPickup(type,x,z,id));
+    return;
+  }
+  if(m.t==='st'){ if(NET.mode==='client') applyState(m); return; }
+  if(!NET.started || NET.mode!=='host') return;
+  if(m.t==='in'){
+    const pl=ensurePlayer(m.id);
+    pl.pos.set(m.x,m.y,m.z); pl.target.set(m.x,m.y,m.z);
+    pl.yaw=m.yaw; pl.pitch=m.pitch;
+    pl.hp=m.hp; pl.weapon=m.weapon; pl.ammo=m.ammo; pl.cash=m.cash; pl.kills=m.kills; pl.grenades=m.grenades;
+    if(m.dead && !pl.dead){ pl.dead=true; pl.respawnT=3; }
+    return;
+  }
+  if(m.t==='shot'){
+    ensurePlayer(m.id);
+    const W=WEAPONS[m.w]||WEAPONS.pistol;
+    resolveShot(new THREE.Vector3(m.o[0],m.o[1],m.o[2]), new THREE.Vector3(m.d[0],m.d[1],m.d[2]), W, m.id);
+    return;
+  }
+  if(m.t==='nade'){
+    ensurePlayer(m.id);
+    explodeAt(new THREE.Vector3(m.land[0],m.land[1],m.land[2]));
+    return;
+  }
+  if(m.t==='buy'){
+    const pl=ensurePlayer(m.id);
+    const W=WEAPONS[m.key];
+    if(W && pl.cash>=W.price && pl.weapon!==m.key){
+      pl.cash-=W.price; pl.weapon=m.key; pl.ammo=W.mag;
+      netFx({k:'msg', id:m.id, text:W.name+' PURCHASED'});
     }
     return;
   }
-  if(!NET.started) return;
-  const id=conn.peer;
-  const pl=NET.players[id];
-  if(d.t==='in'){
-    if(!pl) return;
-    pl.pos.set(d.x,d.y,d.z); pl.target.set(d.x,d.y,d.z);
-    pl.yaw=d.yaw; pl.pitch=d.pitch;
-    pl.hp=d.hp; pl.weapon=d.weapon; pl.ammo=d.ammo; pl.cash=d.cash; pl.kills=d.kills; pl.grenades=d.grenades;
-    if(d.dead && !pl.dead){ pl.dead=true; pl.respawnT=3; }
-    return;
-  }
-  if(d.t==='shot'){
-    const W=WEAPONS[d.w]||WEAPONS.pistol;
-    resolveShot(new THREE.Vector3(d.o[0],d.o[1],d.o[2]), new THREE.Vector3(d.d[0],d.d[1],d.d[2]), W, id);
-    return;
-  }
-  if(d.t==='nade'){
-    explodeAt(new THREE.Vector3(d.land[0],d.land[1],d.land[2]));
-    return;
-  }
-  if(d.t==='buy'){
-    if(!pl) return;
-    const W=WEAPONS[d.key];
-    if(W && pl.cash>=W.price && pl.weapon!==d.key){
-      pl.cash-=W.price; pl.weapon=d.key; pl.ammo=W.mag;
-      netFx({k:'msg', id, text:W.name+' PURCHASED'});
-    }
-    return;
-  }
-  if(d.t==='claim'){
-    if(!pl) return;
-    const pi=pickups.findIndex(p=>p.id===d.pid);
+  if(m.t==='claim'){
+    const pl=ensurePlayer(m.id);
+    const pi=pickups.findIndex(p=>p.id===m.pid);
     if(pi<0) return;
     const p=pickups[pi];
     if(Math.hypot(pl.pos.x-p.x, pl.pos.z-p.z)>2.6) return;
@@ -774,32 +827,13 @@ function handleHostMsg(conn, d){
     if(old!=='pistol') spawnPickup(old, pl.pos.x, pl.pos.z);
     scene.remove(p.group); pickups.splice(pi,1);
     broadcastPickups();
-    netFx({k:'msg', id, text:WEAPONS[p.type].name+' ACQUIRED'});
+    netFx({k:'msg', id:m.id, text:WEAPONS[p.type].name+' ACQUIRED'});
     return;
   }
 }
 function broadcastPickups(){
   if(NET.mode!=='host') return;
-  const list=pickups.map(p=>[p.id,p.type,p.x,p.z]);
-  NET.conns.forEach(c=>{ try{c.send({t:'pick', list});}catch(e){} });
-}
-
-// ---------------- client message handling ----------------
-function handleClientMsg(d){
-  NET.hostMsgAt=Date.now();
-  if(d.t==='lobby'){
-    lobbyNames={};
-    d.names.forEach(([id,name])=>{ lobbyNames[id]=name; });
-    renderLobby();
-    return;
-  }
-  if(d.t==='start'){ startMatch(); return; }
-  if(d.t==='pick'){
-    clearPickups();
-    d.list.forEach(([id,type,x,z])=>spawnPickup(type,x,z,id));
-    return;
-  }
-  if(d.t==='st'){ applyState(d); return; }
+  sendNet({t:'pick', list:pickups.map(p=>[p.id,p.type,p.x,p.z])});
 }
 function applyState(d){
   for(const arr of d.p){
@@ -891,7 +925,7 @@ function broadcastState(){
   const b=ammoBoxes.map(ab=>[ab.x,ab.z]);
   const fx=NET.fxQueue.splice(0);
   const msg={t:'st', p, e, b, fx};
-  NET.conns.forEach(c=>{ try{c.send(msg);}catch(err){} });
+  sendNet(msg);
 }
 function renderLeaderboard(){
   const rows=[{name:myName, kills:player.kills, me:true}];
@@ -1227,8 +1261,8 @@ function shoot(){
   const dir=new THREE.Vector3(); camera.getWorldDirection(dir);
   if(isAuthority()){
     resolveShot(camera.position.clone(), dir, W, myId);
-  } else if(NET.conn){
-    NET.conn.send({t:'shot', o:[camera.position.x,camera.position.y,camera.position.z], d:[dir.x,dir.y,dir.z], w:player.weapon});
+  } else if(NET.ch){
+    sendNet({t:'shot', o:[camera.position.x,camera.position.y,camera.position.z], d:[dir.x,dir.y,dir.z], w:player.weapon});
   }
   if(player.ammo===0) startReload();
 }
@@ -1280,7 +1314,7 @@ let nearestPickup=null;
 const hintEl=document.getElementById('pickup-hint');
 function tryPickup(){
   if(!nearestPickup) return;
-  if(NET.mode==='client' && NET.conn){ NET.conn.send({t:'claim', pid:nearestPickup.id}); return; }
+  if(NET.mode==='client' && NET.ch){ sendNet({t:'claim', pid:nearestPickup.id}); return; }
   const p=nearestPickup;
   pickupSound();
   // drop current weapon where you stand (unless pistol)
@@ -1362,7 +1396,7 @@ function closeShop(){
 }
 function buyWeapon(key){
   const W=WEAPONS[key];
-  if(NET.mode==='client' && NET.conn){ NET.conn.send({t:'buy', key}); return; }
+  if(NET.mode==='client' && NET.ch){ sendNet({t:'buy', key}); return; }
   if(player.cash<W.price) return;
   player.cash-=W.price;
   player.weapon=key; player.ammo=W.mag; player.reloading=false;
@@ -1499,8 +1533,8 @@ function explodeAt(p){
       if(d<6.5) hurtRemote(id, Math.round(32*(1-d/6.5)));
     }
     netFx({k:'explode', p:[p.x,p.y,p.z]});
-  } else if(NET.conn){
-    NET.conn.send({t:'nade', land:[p.x,p.y,p.z]});
+  } else if(NET.ch){
+    sendNet({t:'nade', land:[p.x,p.y,p.z]});
   }
 }
 
@@ -1957,9 +1991,9 @@ function animate(){
   }
 
   // ---- network tick ----
-  if(NET.mode==='client' && NET.conn && locked && performance.now()-NET.lastInput>50){
+  if(NET.mode==='client' && NET.ch && locked && performance.now()-NET.lastInput>50){
     NET.lastInput=performance.now();
-    try{ NET.conn.send({t:'in', x:player.pos.x, y:player.pos.y, z:player.pos.z, yaw:player.yaw, pitch:player.pitch, hp:player.hp, weapon:player.weapon, ammo:player.ammo, cash:player.cash, kills:player.kills, dead:player.dead?1:0, grenades:player.grenades}); }catch(e){}
+    sendNet({t:'in', x:player.pos.x, y:player.pos.y, z:player.pos.z, yaw:player.yaw, pitch:player.pitch, hp:player.hp, weapon:player.weapon, ammo:player.ammo, cash:player.cash, kills:player.kills, dead:player.dead?1:0, grenades:player.grenades});
   }
   if(NET.mode==='host' && NET.started && performance.now()-NET.lastState>66){
     NET.lastState=performance.now();
@@ -2055,7 +2089,7 @@ function animate(){
 }
 window.__dbg={
   enemies, dying, player, bloodParticles, ammoBoxes, rockets, pickups, net:NET,
-  killEnemy, spawnEnemy, nextWave, startMatch,
+  killEnemy, spawnEnemy, nextWave, startMatch, pump:()=>animate(),
   setLocked:v=>{ locked=v; },
   setMyName:n=>{ myName=n; },
   getMyId:()=>myId,
