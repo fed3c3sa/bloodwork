@@ -478,7 +478,7 @@ makeRock(6,4,1.6); makeRock(-7,-5,1.3);
 
 Math.random=_origRandom;
 // ================================================================ NETWORK (PeerJS, host-authoritative)
-const HOST_ID='bloodwork-arena';
+const HOST_ID='bloodwork-arena-x7q2';
 const TYPE_KEYS=['grunt','runner','brute'];
 const NET={
   mode:'solo',                 // solo | host | client
@@ -687,9 +687,10 @@ function joinAsClient(){
     NET.conn=conn;
     conn.on('open', ()=>{
       NET.mode='client'; myId=NET.peer.id;
+      NET.joinedAt=Date.now(); NET.hostMsgAt=0;
       conn.send({t:'hello', name:myName});
       lobbyEl.style.display='flex';
-      document.getElementById('lobby-note').textContent='Joined as '+myName+' — waiting for the host to start…';
+      document.getElementById('lobby-note').textContent='Joined as '+myName+' — connecting to host…';
       updateNetstat();
     });
     conn.on('data', d=>handleClientMsg(d));
@@ -704,6 +705,23 @@ function removePlayer(id){
   if(pl && pl.avatar) scene.remove(pl.avatar);
   delete NET.players[id];
 }
+
+// If nobody answers as host within a few seconds (stale id from a closed tab,
+// host offline, …), take over hosting automatically so the first player is never stuck.
+setInterval(()=>{
+  if(NET.mode==='client' && !NET.started){
+    const silent=!NET.hostMsgAt || (Date.now()-NET.hostMsgAt>8000);
+    const alone=Object.keys(lobbyNames).length===0;
+    if(alone && silent && Date.now()-(NET.joinedAt||0)>6000){
+      NET.mode='pending';
+      if(NET.peer){ try{NET.peer.destroy();}catch(e){} NET.peer=null; }
+      NET.conn=null;
+      const note=document.getElementById('lobby-note');
+      if(note) note.textContent='No host found — claiming hosting…';
+      tryBecomeHost();
+    }
+  }
+},2000);
 
 // ---------------- host message handling ----------------
 function handleHostMsg(conn, d){
@@ -768,6 +786,7 @@ function broadcastPickups(){
 
 // ---------------- client message handling ----------------
 function handleClientMsg(d){
+  NET.hostMsgAt=Date.now();
   if(d.t==='lobby'){
     lobbyNames={};
     d.names.forEach(([id,name])=>{ lobbyNames[id]=name; });
